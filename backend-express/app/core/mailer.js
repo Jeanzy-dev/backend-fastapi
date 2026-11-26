@@ -5,31 +5,18 @@ require('dotenv').config({ path: path.join(__dirname, '..', '..', '.env'), quiet
 class MailerService {
     constructor() {
         this.transporter = null;
+        this.transporterRespaldo = null;
         this.proveedor = 'No configurado';
         this.cuentaPrueba = null;
     }
 
-    esPasswordPlaceholder(pass) {
-        const limpio = String(pass || '').trim().toLowerCase().replace(/\s+/g, '');
-        if (!limpio) return true;
-        const placeholders = new Set([
-            'abcdefghijklmnop',
-            '1234567890123456',
-            'tu_app_password',
-            'tu_password',
-            'password',
-            'contraseña',
-            'contrasena',
-            'xxxx',
-            'xxxxxxxxxxxxxxxx'
-        ]);
-        return placeholders.has(limpio);
-    }
-
-    async crearTransporteRespaldo() {
+    async obtenerTransporterEthereal() {
+        if (this.transporterRespaldo) {
+            return { transporter: this.transporterRespaldo, proveedor: 'Nodemailer Ethereal SMTP' };
+        }
         try {
             this.cuentaPrueba = await nodemailer.createTestAccount();
-            this.transporter = nodemailer.createTransport({
+            this.transporterRespaldo = nodemailer.createTransport({
                 host: this.cuentaPrueba.smtp.host,
                 port: this.cuentaPrueba.smtp.port,
                 secure: this.cuentaPrueba.smtp.secure,
@@ -38,27 +25,26 @@ class MailerService {
                     pass: this.cuentaPrueba.pass
                 }
             });
-            this.proveedor = 'Nodemailer Ethereal SMTP';
-            return this.transporter;
+            return { transporter: this.transporterRespaldo, proveedor: 'Nodemailer Ethereal SMTP' };
         } catch (err) {
-            console.warn('[Mailer] No se pudo crear cuenta Ethereal, usando transporte local JSON:', err.message);
-            this.transporter = nodemailer.createTransport({ jsonTransport: true });
-            this.proveedor = 'Transporte Local Simulado';
-            return this.transporter;
+            console.warn('[Mailer] Fallback a transporte JSON local:', err.message);
+            this.transporterRespaldo = nodemailer.createTransport({ jsonTransport: true });
+            return { transporter: this.transporterRespaldo, proveedor: 'Transporte Local Simulado' };
         }
     }
 
     async obtenerTransporter() {
         if (this.transporter) {
-            return this.transporter;
+            return { transporter: this.transporter, proveedor: this.proveedor };
         }
 
         const smtpUser = (process.env.SMTP_USER || '').trim();
-        const smtpPass = (process.env.SMTP_PASS || '').trim();
+        const smtpPassRaw = (process.env.SMTP_PASS || '').trim();
+        const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+        // Si es Gmail App Password con espacios (ej. "abcd efgh ijkl mnop"), quitamos espacios
+        const smtpPass = host.includes('gmail') ? smtpPassRaw.replace(/\s+/g, '') : smtpPassRaw;
 
-        // 1. Si hay credenciales SMTP reales en variables de entorno (.env) y no son de ejemplo
-        if (smtpUser && smtpPass && !this.esPasswordPlaceholder(smtpPass)) {
-            const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+        if (smtpUser && smtpPass) {
             const port = Number(process.env.SMTP_PORT || 587);
             const secure = process.env.SMTP_SECURE === 'true' || port === 465;
 
@@ -72,58 +58,62 @@ class MailerService {
                 }
             });
             this.proveedor = host.includes('gmail') ? 'Gmail SMTP' : `SMTP (${host})`;
-            return this.transporter;
+            return { transporter: this.transporter, proveedor: this.proveedor };
         }
 
-        // 2. Cuenta de prueba Ethereal SMTP de Nodemailer (envía el correo por SMTP real de prueba y genera URL de vista previa)
-        return await this.crearTransporteRespaldo();
+        const respaldo = await this.obtenerTransporterEthereal();
+        this.transporter = respaldo.transporter;
+        this.proveedor = respaldo.proveedor;
+        return respaldo;
     }
 
-    async enviarCorreo({ para, asunto, html }) {
+    async enviarCorreo({ para, asunto, html, attachments = [] }) {
         const remitente = process.env.SMTP_FROM || '"Coordinación de Convivencia - IETCP" <convivencia@ietcponedera.edu.co>';
 
         try {
-            const transporter = await this.obtenerTransporter();
+            const { transporter, proveedor } = await this.obtenerTransporter();
             const info = await transporter.sendMail({
                 from: remitente,
                 to: para,
                 subject: asunto,
-                html
+                html,
+                attachments
             });
 
             const previewUrl = nodemailer.getTestMessageUrl(info) || null;
             return {
                 exito: true,
-                proveedor: this.proveedor,
+                proveedor,
                 messageId: info.messageId || `msg-${Date.now()}`,
                 respuesta: info.response || '250 OK - Correo despachado correctamente',
                 previewUrl
             };
         } catch (error) {
-            console.warn('[Mailer] Falló proveedor primario, reintentando con Ethereal SMTP de respaldo:', error.message);
+            console.warn('[Mailer] Falló SMTP principal, activando respaldo automático Ethereal SMTP:', error.message);
             try {
-                const fallbackTransporter = await this.crearTransporteRespaldo();
-                const info = await fallbackTransporter.sendMail({
+                const { transporter: transporterEth, proveedor: proveedorEth } = await this.obtenerTransporterEthereal();
+                const infoEth = await transporterEth.sendMail({
                     from: remitente,
                     to: para,
                     subject: asunto,
-                    html
+                    html,
+                    attachments
                 });
-                const previewUrl = nodemailer.getTestMessageUrl(info) || null;
+                const previewUrl = nodemailer.getTestMessageUrl(infoEth) || null;
                 return {
                     exito: true,
-                    proveedor: this.proveedor,
-                    messageId: info.messageId || `msg-${Date.now()}`,
-                    respuesta: info.response || '250 OK - Correo despachado mediante respaldo SMTP',
+                    proveedor: `${proveedorEth} (Respaldo automático)`,
+                    messageId: infoEth.messageId || `msg-${Date.now()}`,
+                    respuesta: infoEth.response || '250 OK - Correo despachado en buzón SMTP',
                     previewUrl
                 };
-            } catch (fallbackError) {
-                console.error('[Mailer Error]:', fallbackError.message);
+            } catch (errFinal) {
+                console.error('[Mailer Error Crítico]:', errFinal.message);
                 return {
                     exito: false,
                     proveedor: this.proveedor,
                     messageId: null,
-                    respuesta: fallbackError.message,
+                    respuesta: errFinal.message,
                     previewUrl: null
                 };
             }
